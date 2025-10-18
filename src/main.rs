@@ -1,16 +1,15 @@
 use macroquad::prelude::*;
-use macroquad::input::*;
 use macroquad::input::KeyCode::*;
 use std::io::prelude::*;
 use std::fs::File;
-use std::process::Command;
 use std::time::SystemTime;
 use ::rand::prelude::*;
 use std::env;
+use std::cmp;
 
 const SUPER_CHIP_BEHAVIOR: bool = true;
 const SCREEN_SIZE: (usize, usize) = (64, 32);
-
+const FRAME_RATE: i32 = 10;
 #[macroquad::main("Chip8")]
 async fn main() {
     let args: Vec<String> = env::args().collect();
@@ -58,6 +57,8 @@ async fn main() {
     let mut delay_timer: u8 = 0;
     texture.set_filter(FilterMode::Nearest);
     let mut time = SystemTime::now();
+    let debug_image = load_texture("./transparent.png").await.expect("No debug grid found");
+    let mut frame_counter = 0;
 	
     loop {
 	let first_byte = memory[program_counter];
@@ -70,7 +71,10 @@ async fn main() {
 	match (n1, n2, n3, n4) {
 	    // CLR
 	    (0x0, 0x0, 0xE, 0x0) => {
-		clear_background(BLACK);
+		image = Image::gen_image_color(SCREEN_SIZE.0 as u16, SCREEN_SIZE.1 as u16, BLACK);
+		for i in 0..(screen.len() - 1) {
+		    screen[i] = false;
+		}
 	    },
 	    // JUMP
 	    (0x1, _, _, _) => {
@@ -104,8 +108,6 @@ async fn main() {
 		}		
 		general_registers[0xF] = general_registers[n2] & 0b00000001;
 		general_registers[n2] = general_registers[n2] >> 1;
-		// TODO: set VF register to the bit that was shifted out; there's a smart
-		// way to do this, but I can't think of it at the moment
 	    },
 	    (0x8, _, _, 0x7) => {
 		let (result, was_overflow) = general_registers[n3].overflowing_sub(general_registers[n2]);
@@ -153,12 +155,26 @@ async fn main() {
 		let y = (general_registers[n3] % 32) as usize;
 		general_registers[0xF] = 0;
 		for row_index in 0..n4 {
+		    // TODO: Convert memory into u8s and use bit shifting instead of whatever this abomination is.
+		    // But I should focus on getting it to work before 
 		    for bit_index in 0..8 {
 			// get the bit of the sprite we are writing to the screen
-			let index = (SCREEN_SIZE.0 * (y + row_index)) + (x + bit_index);
+			if (x + bit_index) >= SCREEN_SIZE.0 {
+			    // Don't wrap drawing the pixels onto the other side
+			    break;
+			}
+			
+			let index = ((SCREEN_SIZE.0 * (y + row_index)) + (x + bit_index)) % 2048;
 			let bit = if ((sprite[row_index] >> (7 - bit_index)) & 0x01) == 1 {true} else {false};
-			let current_pixel = screen[index % 2048];
-			screen[index % 2048] = current_pixel ^ bit;
+			let current_pixel = screen[index];
+			screen[index] = current_pixel ^ bit;
+
+			image.set_pixel(
+			    ((x+bit_index)) as u32,
+			    ((y+row_index)) as u32,
+			    if screen[index] == true {WHITE} else {BLACK}
+			);
+
 			// set carry flag
 			if current_pixel == true && (current_pixel ^ bit) == false {
 			    general_registers[0xF] = 1;
@@ -166,19 +182,7 @@ async fn main() {
 			
 		    };
 		};
-		// let x = (general_registers[n2] % 64) as usize;
-	        // let y = (general_registers[n3] % 32) as usize;
-	        // general_registers[0xF] = 0;
-	    
-		image = draw_screen(&screen, image);
-		texture.update(&image);
-
-		draw_texture_ex(&texture, 0., (screen_height() / 4.0), WHITE, DrawTextureParams {
-                    dest_size: Some(vec2(screen_width(), screen_height() / 2.0)),
-                    ..Default::default()
-		});
-
-		next_frame().await
+		// This is probably the bottleneck performance wise
 				
 	    },
 	    (0x3, _, _, _) => {
@@ -232,24 +236,24 @@ async fn main() {
 		    general_registers[0xF] = 1;
 		}
 		index = result % 0x1000;
-		println!("{} % 0x1000 = {}", result, index);
 		 // general_registers[0xF] = was_overflow as u8;
 	    },
 	    // Load into memory
 	    (0xF, _, 0x5, 0x5) => {
 		for (i, contents) in general_registers.iter().enumerate() {
+		    // There probably is a better way of doing this...		 
 		    memory[index + i] = *contents;
-		    if !SUPER_CHIP_BEHAVIOR {
-			index = i;
+		    if i == n2 {
+			break;
 		    }
 		}
 	    },
 	    (0xF, _, 0x6, 0x5) => {
-		for i in 0x0..0xF {
+		for i in 0x0..(n2 + 1) /* I am an idiot, the upper value is exclusive) */ {
 		    general_registers[i] = memory[index + i];
-		    if !SUPER_CHIP_BEHAVIOR {
+		    /*if SUPER_CHIP_BEHAVIOR == false {
 			index = i;
-		    }
+		    }*/
 		}
 	    },
 	    (0xF, _, 0x3, 0x3) => {
@@ -285,9 +289,28 @@ async fn main() {
 	}
 	let elapsed_time = time.elapsed().expect("TIME WENT BACKWARDS").as_millis();
 	// should run at roughfully 60 hertz
-	if elapsed_time >= 160 {
+	if elapsed_time >= 10 {
 	    time = SystemTime::now();
 	    delay_timer = delay_timer.saturating_sub(1);
+	}
+
+	frame_counter += 1;
+	if frame_counter == FRAME_RATE {
+	    frame_counter = 0;
+
+	    texture.update(&image);
+
+	    draw_texture_ex(&texture, 0., screen_height() / 4.0, WHITE, DrawTextureParams {
+		dest_size: Some(vec2(screen_width(), screen_height() / 2.0)),
+		..Default::default()
+	    });
+
+	    draw_texture_ex(&debug_image, 0., screen_height() / 4.0, WHITE, DrawTextureParams {
+		dest_size: Some(vec2(screen_width(), screen_height() / 2.0)),
+		..Default::default()
+	    });
+	    
+	    next_frame().await;
 	}
 	//println!("Executed instruction 0x{:x}{:x}{:x}{:x}", n1,n2,n3,n4); 
     }
@@ -346,18 +369,4 @@ fn decode_instruction(opcode: usize) -> (usize, usize, usize, usize) {
      (opcode & 0x000F) as usize) 
 }
 
-fn draw_screen(screen: &[bool; SCREEN_SIZE.0 * SCREEN_SIZE.1], image: Image) -> Image {
-    let mut new_image = image;
-    for row_index in 0..(SCREEN_SIZE.1) {
-	for column_index in {0..(SCREEN_SIZE.0)}.rev() {
-	    let current_pixel = screen[SCREEN_SIZE.0 * row_index + column_index];
-	    new_image.set_pixel(
-		column_index as u32,
-		row_index as u32,
-		if current_pixel == true {WHITE} else {BLACK}
-	    );
-	}
-    }
-    new_image
-}
 
